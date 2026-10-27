@@ -14,8 +14,10 @@
 
 import ctypes
 import json
+import os
 import queue
 import threading
+import time
 from collections import OrderedDict
 from functools import partial
 
@@ -99,6 +101,24 @@ class SynthDriver(BaseSynthDriver):
 			availableInSettingsRing=True,
 		),
 		NumericDriverSetting(
+			# NVDA sometimes asks for an announcement and then cancels it
+			# ~150 ms later, when a newer event supersedes it. Feeding the
+			# moment audio exists lets a syllable escape before the cancel
+			# lands, heard as stuttering. Holding the first audio of an
+			# utterance back this long means such an announcement is never
+			# heard at all.
+			#
+			# The hold is not paid on every announcement — that is a flat
+			# latency tax on every key press, which is what it felt like. It
+			# arms only once NVDA has actually just killed an announcement
+			# this fast, and disarms as soon as one survives longer, so
+			# ordinary navigation (where announcements live ~500 ms until the
+			# next key press) speaks immediately. 0 disables it entirely.
+			"startupHold", "Hold before first audio (ms)", defaultVal=180,
+			minVal=0, maxVal=500, normalStep=20,
+			availableInSettingsRing=True,
+		),
+		NumericDriverSetting(
 			"sentencePause", "Sentence pause (ms)", defaultVal=0,
 			minVal=_params.SENTENCE_PAUSE_RANGE[0], maxVal=_params.SENTENCE_PAUSE_RANGE[1],
 		),
@@ -134,6 +154,13 @@ class SynthDriver(BaseSynthDriver):
 	}
 	supportedNotifications = {synthIndexReached, synthDoneSpeaking}
 
+	#: How far the engine may run ahead of the device, in bytes of 16-bit
+	#: mono. This is the cushion that absorbs a scheduling hiccup without the
+	#: device running dry; it costs no latency, because playback still starts
+	#: on the first chunk. Beyond it the queue is what paces synthesis to real
+	#: time.
+	PREBUFFER_BYTES = 2 * _dectalk.SAMPLE_RATE  # 1.0 s
+
 	@classmethod
 	def check(cls):
 		import os
@@ -162,23 +189,88 @@ class SynthDriver(BaseSynthDriver):
 		self._inflection = 50  # NVDA 0..100; 50 = the voice's own pitch range
 		self._volume = 72  # [:vo set], 0..99
 		self._spf = 100
+		self._startupHold = 180
+		self._holdUntil = None
+		# When NVDA last asked for speech, and whether the cancel that killed
+		# it came inside the hold window. Together they decide whether the
+		# next announcement is worth holding back: NVDA supersedes an
+		# announcement that fast only in bursts, and outside them the hold is
+		# pure latency on every key press.
+		self._lastSpeakAt = None
+		self._holdArmed = False
+		# The generation the hold was last paid on. A generation only ever
+		# changes in cancel(), so "first utterance of a generation" is exactly
+		# "first announcement after NVDA cancelled". Later utterances of the
+		# same burst are a continuation NVDA is already committed to, and
+		# holding those back inserts dead air whenever the pipeline has
+		# momentarily run dry (measured in a live capture: 180 ms of silence
+		# dropped into the middle of a four-part announcement, because the
+		# device happened to drain 17 ms before the next part was queued).
+		self._heldGeneration = None
 		self._sentencePause = 0
 		self._commaPause = 0
 		self._splitMultiCase = True
 		self._inlineCommands = True
 
 		self._queue = queue.Queue()
+		# Completion (player idle + synthDoneSpeaking) runs on its own thread:
+		# WavePlayer.idle() blocks until every fed sample has played, and doing
+		# that on the synthesis thread means the next utterance cannot even
+		# start being built until the device has run dry — the chop this driver
+		# used to have between phrases.
+		self._doneQueue = queue.Queue()
+		self._busy = False  # worker is mid-utterance
+		# Per-utterance timing, logged at debug level: dead air between
+		# phrases does not show up in the audio itself, so the log is the
+		# only place it is visible.
+		self._fedBytes = 0
+		self._firstFeed = None
+		# Playback bookkeeping for the feed thread: when the device last
+		# started from empty and how much audio has gone in since. Wall clock
+		# running ahead of that total means the device ran dry mid-stream,
+		# which is a chop the synthesized audio itself does not contain and
+		# nothing else in the driver can see.
+		self._streamStart = None
+		self._streamBytes = 0
+		self._feeding = False
+		# While debug logging is on, everything fed to the player is also
+		# written to a wav in the temp directory. Playback problems that the
+		# synthesized audio itself does not contain can only be told apart
+		# from ones it does by looking at exactly what reached the device.
+		self._dump = None
+		self._dumpBytes = 0
 		self._generation = 0
 		self._genLock = threading.Lock()
 		self._thread = threading.Thread(
 			target=self._workerLoop, name="DECtalkSynth", daemon=True
 		)
 		self._thread.start()
+		self._doneThread = threading.Thread(
+			target=self._doneLoop, name="DECtalkDone", daemon=True
+		)
+		self._doneThread.start()
+		# Handing audio to the device is its own thread as well: WavePlayer's
+		# feed() blocks until the device has room, so doing it on the thread
+		# the engine calls back on tied synthesis to playback. The engine
+		# could never build up a cushion, and DECtalk only runs a little
+		# faster than real time, so any hiccup starved the device mid-word.
+		self._feedQueue = queue.Queue()
+		self._pendingBytes = 0  # queued for the device but not handed over yet
+		self._pendingLock = threading.Lock()
+		self._feedThread = threading.Thread(
+			target=self._feedLoop, name="DECtalkFeed", daemon=True
+		)
+		self._feedThread.start()
 
 	def terminate(self):
 		self.cancel()
 		self._queue.put(None)
+		self._doneQueue.put(None)
+		self._feedQueue.put(None)
 		self._thread.join(timeout=5)
+		self._doneThread.join(timeout=5)
+		self._feedThread.join(timeout=5)
+		self._closeDump()  # after the feed thread, which is what writes it
 		self._player.close()
 		self._engine.close()
 
@@ -198,18 +290,47 @@ class SynthDriver(BaseSynthDriver):
 
 	def speak(self, speechSequence):
 		ops = self._buildOps(speechSequence)
-		self._queue.put((self._generation, ops))
+		queuedAt = time.perf_counter()
+		self._lastSpeakAt = queuedAt
+		self._queue.put((self._generation, ops, queuedAt))
 
 	def cancel(self):
+		"""Silence immediately. Runs on NVDA's main thread.
+
+		Everything here is ordered by how much it costs to be late. The clock
+		reading comes first because it is a statement about when NVDA asked;
+		the generation bump next, because every moment before it is audio of
+		the cancelled utterance the feed path is still allowed to hand over;
+		the debug line last, because building it — and the log file write
+		behind it — is bounded by nothing, and in a live capture it held the
+		bump off long enough for 320 ms of a killed announcement to reach the
+		player after the cancel.
+		"""
+		# The startup hold is armed only when this cancel is the pattern the
+		# hold exists for: an announcement superseded before it had a chance
+		# to be heard.
+		lastSpeakAt = self._lastSpeakAt
+		self._holdArmed = (
+			lastSpeakAt is not None
+			and (time.perf_counter() - lastSpeakAt) * 1000 <= self._startupHold
+		)
 		with self._genLock:
 			self._generation += 1
-		try:
-			while True:
-				self._queue.get_nowait()
-		except queue.Empty:
-			pass
 		self._player.stop()
 		self._engine.stop()
+		for q in (self._queue, self._doneQueue, self._feedQueue):
+			try:
+				while True:
+					if q.get_nowait() is None:
+						q.put(None)
+						break
+			except queue.Empty:
+				pass
+		self._streamStart = None  # the device is empty again
+		with self._pendingLock:
+			self._pendingBytes = 0
+		if log.isEnabledFor(log.DEBUG):
+			log.debug("DECtalk: cancel at %.2f s in dump" % (self._dumpPos(),))
 
 	def pause(self, switch):
 		self._player.pause(switch)
@@ -387,7 +508,11 @@ class SynthDriver(BaseSynthDriver):
 		sample = text or "DECtalk voice preview. The quick brown fox jumps over the lazy dog."
 		prefix = self._commandPrefixFor(base, clean, isCustom=True)
 		self.cancel()
-		self._queue.put((self._generation, [("text", prefix + _text.engine_ascii(sample))]))
+		self._queue.put((
+			self._generation,
+			[("text", prefix + _text.engine_ascii(sample))],
+			time.perf_counter(),
+		))
 
 	# -- worker thread -------------------------------------------------------
 
@@ -396,25 +521,100 @@ class SynthDriver(BaseSynthDriver):
 			item = self._queue.get()
 			if item is None:
 				break
-			generation, ops = item
+			generation, ops, queuedAt = item
 			if generation != self._generation:
 				continue
+			self._busy = True
+			self._fedBytes = 0
+			self._firstFeed = None
+			self._holdUntil = (
+				queuedAt + self._startupHold / 1000.0
+				if (
+					self._startupHold
+					and self._holdArmed
+					and generation != self._heldGeneration
+				)
+				else None
+			)
+			self._heldGeneration = generation
+			started = time.perf_counter()
 			try:
 				self._processUtterance(generation, ops)
 			except Exception:
 				log.exception("DECtalk: error processing utterance")
+			finally:
+				self._busy = False
+			if log.isEnabledFor(log.DEBUG):
+				log.debug(
+					"DECtalk: utterance queued->start %.0f ms, synth %.0f ms, "
+					"first audio +%.0f ms, %.0f ms of speech, %d still queued, "
+					"dump ends %.2f s"
+					% (
+						(started - queuedAt) * 1000,
+						(time.perf_counter() - started) * 1000,
+						((self._firstFeed - started) * 1000) if self._firstFeed else -1,
+						self._fedBytes / 2.0 / _dectalk.SAMPLE_RATE * 1000,
+						self._queue.qsize(),
+						self._dumpPos(),
+					)
+				)
 			# Report completion only once the pipeline is drained. NVDA queues
 			# several utterances ahead during continuous reading (say all); a
 			# synthDoneSpeaking fired between chunks tells NVDA speech ended and
-			# stalls the read. Idle the player here too (not between chunks) so
-			# audio flows continuously.
+			# stalls the read. The idle/notify itself happens on _doneLoop so
+			# this thread stays free to synthesize whatever arrives next.
 			if generation == self._generation and self._queue.empty():
+				self._doneQueue.put(generation)
+
+	def _doneLoop(self):
+		"""Idle the player and report synthDoneSpeaking, off the synth thread.
+
+		WavePlayer.idle() blocks until playback has drained, so it must never
+		run on the thread that builds the next utterance.
+		"""
+		while True:
+			generation = self._doneQueue.get()
+			if generation is None:
+				break
+			# Only the newest request matters; collapse any backlog.
+			while True:
 				try:
-					self._player.idle()
-				except Exception:
-					log.exception("DECtalk: player idle failed")
-				if generation == self._generation and self._queue.empty():
-					synthDoneSpeaking.notify(synth=self)
+					nxt = self._doneQueue.get_nowait()
+				except queue.Empty:
+					break
+				if nxt is None:
+					self._doneQueue.put(None)
+					break
+				generation = nxt
+			if generation != self._generation or self._busy or not self._queue.empty():
+				# More speech is already on the way — leave the stream running.
+				continue
+			# Synthesis is done, but the feed thread may still be handing the
+			# tail of it to the device; idle() would return early otherwise.
+			while generation == self._generation and (
+				self._feeding or not self._feedQueue.empty()
+			):
+				time.sleep(0.005)
+			if generation != self._generation or self._busy or not self._queue.empty():
+				continue
+			idleStart = time.perf_counter()
+			try:
+				self._player.idle()
+			except Exception:
+				log.exception("DECtalk: player idle failed")
+			self._streamStart = None  # the device is empty again
+			if log.isEnabledFor(log.DEBUG):
+				log.debug(
+					"DECtalk: drained player in %.0f ms"
+					% ((time.perf_counter() - idleStart) * 1000)
+				)
+			if (
+				generation == self._generation
+				and not self._busy
+				and self._queue.empty()
+				and self._doneQueue.empty()
+			):
+				synthDoneSpeaking.notify(synth=self)
 
 	def _processUtterance(self, generation, ops):
 		self._sonicActive = self._sonicBoostActive()
@@ -425,7 +625,7 @@ class SynthDriver(BaseSynthDriver):
 			# would otherwise surface at this utterance's first flush.
 			# Flush the stragglers through, then discard everything.
 			self._sonicStream.flush()
-			self._drainSonic(discard=True)
+			self._drainSonic(generation, discard=True)
 			self._sonicStream.speed = self._sonicSpeed()
 		speed = self._sonicSpeed() if self._sonicActive else 1.0
 		for kind, payload in ops:
@@ -443,21 +643,173 @@ class SynthDriver(BaseSynthDriver):
 			elif kind == "silence":
 				frames = int(_dectalk.SAMPLE_RATE * payload / 1000.0 / speed)
 				if frames > 0 and generation == self._generation:
-					self._player.feed(b"\x00\x00" * frames)
+					self._playerFeed(generation, b"\x00\x00" * frames)
 		# Player idle + synthDoneSpeaking are handled by _workerLoop once the
 		# whole queue drains, so continuous reading isn't interrupted between
 		# chunks (see the comment there).
 
 	# -- Sonic time-stretch (rate boost) --------------------------------------
 
-	def _drainSonic(self, discard=False, onDone=None):
+	def _playerFeed(self, generation, pcm, onDone=None):
+		"""The single point every sample passes through: queue it for the
+		device, whole.
+
+		Chunks are never split. WavePlayer.feed() blocks until the device has
+		room and keeps it fed from inside NVDA's own code for the whole chunk;
+		handing it small pieces instead means coming back to Python between
+		them, and any wait longer than a piece lasts is the device playing out
+		what it had and sitting silent — "move, to, focus" instead of "move to
+		focus", in audio that is itself continuous.
+
+		This runs on the thread the engine calls back on, so blocking here
+		blocks synthesis. It only blocks once PREBUFFER_BYTES are already
+		waiting: up to that point the engine runs ahead of the device, and
+		beyond it the queue is what paces synthesis to real time.
+		"""
+		if generation != self._generation:
+			return  # cancelled; nothing of this utterance may be heard
+		if self._holdUntil is not None and not self._waitOutStartupHold(generation):
+			return
+		if not pcm:
+			if onDone is not None:
+				onDone()
+			return
+		if self._firstFeed is None:
+			self._firstFeed = time.perf_counter()
+		while True:
+			if generation != self._generation:
+				return  # cancelled; none of it is heard
+			with self._pendingLock:
+				if self._pendingBytes < self.PREBUFFER_BYTES:
+					self._pendingBytes += len(pcm)
+					break
+			time.sleep(0.005)
+		self._fedBytes += len(pcm)
+		self._feedQueue.put((generation, pcm, onDone))
+
+	def _feedLoop(self):
+		"""Hand queued audio to the device, off the synthesis thread.
+
+		feed() blocks until the device has room. Absorbing that here is what
+		lets the engine run ahead; it also means a cancel landing while a feed
+		is blocked has already run stop() on the main thread, so the chunk
+		this thread then hands over went in *behind* the stop and would be the
+		only thing the user hears of the cancelled announcement — hence the
+		recheck and second stop() after every feed.
+		"""
+		while True:
+			item = self._feedQueue.get()
+			if item is None:
+				break
+			generation, pcm, onDone = item
+			with self._pendingLock:
+				self._pendingBytes = max(0, self._pendingBytes - len(pcm))
+			if generation != self._generation:
+				continue
+			debug = log.isEnabledFor(log.DEBUG)
+			now = time.perf_counter()
+			if self._streamStart is None:
+				self._streamStart = now
+				self._streamBytes = 0
+			elif debug:
+				# Wall clock ahead of the audio handed over means the device
+				# played everything it had and then sat silent: a chop in the
+				# middle of a word that the synthesized audio does not contain.
+				dry = (now - self._streamStart) - (
+					self._streamBytes / 2.0 / _dectalk.SAMPLE_RATE
+				)
+				if dry > 0.010:
+					log.debug("DECtalk: device ran dry by %.0f ms" % (dry * 1000,))
+					self._streamStart = now
+					self._streamBytes = 0
+			if debug:
+				self._writeDump(pcm)
+			elif self._dump is not None:
+				self._closeDump()
+			self._streamBytes += len(pcm)
+			self._feeding = True
+			try:
+				self._player.feed(pcm, onDone=onDone)
+			except Exception:
+				log.exception("DECtalk: feeding the player failed")
+			finally:
+				self._feeding = False
+			if generation != self._generation:
+				self._player.stop()
+
+	# -- debug audio dump ----------------------------------------------------
+
+	def _waitOutStartupHold(self, generation):
+		"""Block until this utterance's startup hold expires.
+
+		Returns False if it was cancelled while waiting, in which case not one
+		sample of it should reach the player. Runs on the engine's callback
+		thread, which only stalls synthesis — the engine is far faster than
+		real time, so the audio is ready the moment the hold lifts.
+		"""
+		deadline = self._holdUntil
+		self._holdUntil = None
+		if deadline is None:
+			return True
+		while True:
+			if generation != self._generation:
+				return False
+			remaining = deadline - time.perf_counter()
+			if remaining <= 0:
+				return generation == self._generation
+			time.sleep(min(remaining, 0.01))
+
+	def _dumpPos(self):
+		"""Seconds written to the debug wav so far, for lining the log up
+		against the recording."""
+		return self._dumpBytes / 2.0 / _dectalk.SAMPLE_RATE
+
+	def _writeDump(self, pcm):
+		"""Append `pcm` to the debug wav, opening it on first use."""
+		if self._dump is None:
+			import tempfile
+			import wave
+			self._dumpBytes = 0
+			name = "dectalk-fed-%s.wav" % time.strftime("%H%M%S")
+			path = os.path.join(tempfile.gettempdir(), name)
+			try:
+				w = wave.open(path, "wb")
+				w.setnchannels(1)
+				w.setsampwidth(2)
+				w.setframerate(_dectalk.SAMPLE_RATE)
+			except Exception:
+				log.exception("DECtalk: could not open audio dump")
+				self._dump = False  # do not keep retrying
+				return
+			log.info("DECtalk: writing fed audio to %s" % path)
+			self._dump = w
+		if self._dump is False:
+			return
+		try:
+			self._dump.writeframes(pcm)
+			self._dumpBytes += len(pcm)
+		except Exception:
+			log.exception("DECtalk: audio dump failed")
+			self._closeDump()
+			self._dump = False
+
+	def _closeDump(self):
+		dump = self._dump
+		self._dump = None
+		if dump:
+			try:
+				dump.close()
+			except Exception:
+				log.exception("DECtalk: closing audio dump failed")
+
+	def _drainSonic(self, generation, discard=False, onDone=None):
 		"""Feed the player everything Sonic has processed so far."""
 		stream = self._sonicStream
 		if stream.samplesAvailable > 0:
 			data = stream.readShort()
 			if not discard:
-				self._player.feed(
-					ctypes.string_at(data, len(data) * 2), onDone=onDone
+				self._playerFeed(
+					generation, ctypes.string_at(data, len(data) * 2), onDone=onDone
 				)
 				return
 		if onDone is not None:
@@ -465,13 +817,15 @@ class SynthDriver(BaseSynthDriver):
 
 	def _flushSonic(self, generation, onDone=None):
 		self._sonicStream.flush()
-		self._drainSonic(discard=generation != self._generation, onDone=onDone)
+		self._drainSonic(
+			generation, discard=generation != self._generation, onDone=onDone
+		)
 
 	def _feed(self, generation, pcm, onDone=None):
 		"""Feed PCM to the player, through Sonic when rate boost is active."""
 		if not self._sonicActive:
 			if pcm:
-				self._player.feed(pcm, onDone=onDone)
+				self._playerFeed(generation, pcm, onDone=onDone)
 			elif onDone is not None:
 				onDone()
 			return
@@ -486,7 +840,7 @@ class SynthDriver(BaseSynthDriver):
 			# distortion Sonic warns about is inaudible).
 			self._flushSonic(generation, onDone=onDone)
 		else:
-			self._drainSonic()
+			self._drainSonic(generation)
 
 	def _onBuffer(self, generation, state, pcm, marks):
 		"""Feed one engine buffer to the player, splitting it at index marks
@@ -613,6 +967,12 @@ class SynthDriver(BaseSynthDriver):
 		# Floor at the slider minimum even for values arriving from config:
 		# near-0 SPF collapses speech to a blip with no spoken way back.
 		self._spf = _clamp(value, 10, _params.SPF_RANGE[1])
+
+	def _get_startupHold(self):
+		return self._startupHold
+
+	def _set_startupHold(self, value):
+		self._startupHold = _clamp(value, 0, 500)
 
 	def _get_sentencePause(self):
 		return self._sentencePause
