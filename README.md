@@ -58,8 +58,10 @@ Full DECtalk parameter control, the same surface as the Apple/Android apps,
 all in NVDA's Speech settings panel:
 
 - **Standard NVDA sliders:** Rate (maps to `[:rate]`, the engine's full 75–600 wpm range), Volume
-  (`[:vo set]`), Pitch (scales the voice's average pitch, 0.5×–2×), and
-  Inflection (scales the voice's pitch range). **Rate boost** uses NVDA's
+  (`[:vo set]`), Pitch (average pitch across the engine's full 50–350 Hz
+  range) and Inflection (pitch range across its full 0–250% range); selecting
+  a voice puts both sliders at that voice's own values, e.g. Paul's 122 Hz =
+  24% and 100% pitch range = 40%. **Rate boost** uses NVDA's
   bundled Sonic time-stretcher (as in the built-in SAPI 5 rate boost), with
   its own **Rate boost multiplier** slider (100–600%) independent of the
   rate slider — so any DECtalk engine rate can be time-stretched on top,
@@ -68,7 +70,7 @@ all in NVDA's Speech settings panel:
   the add-on's **bundled `sonic.dll`** (built from
   [waywardgeek/sonic](https://github.com/waywardgeek/sonic), Apache-2.0 —
   redistributable, unlike the engine).
-- **Global:** SPF `[:spf]` (also in the synth settings ring), Sentence pause
+- **Global:** SPF `[:spf]`, 1–500 with 100 as normal (also in the synth settings ring), Sentence pause
   `[:pp]`, Comma pause `[:cp]`, "Split mixed-case words" (DECTalk → DEC Talk), and "Allow inline DECtalk commands" (on by
   default — `[:np]`, `[:rate 300]`, phonemic `[hxae<300,10>piy]` singing, and
   everything else works in any spoken text; turn it off to speak brackets

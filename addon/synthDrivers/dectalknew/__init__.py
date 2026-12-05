@@ -57,6 +57,10 @@ def _clamp(value, lo, hi):
 	return max(lo, min(hi, value))
 
 
+# NVDA slider -> [:dv] code it sets, as 0-100 % of the code's full engine range.
+SLIDER_PARAMS = {"pitch": "ap", "inflection": "pr"}
+
+
 class SynthDriver(BaseSynthDriver):
 	# The module and name are "dectalknew", not "dectalk", on purpose:
 	# SynthDriver.initSettings/loadSettings key the config section off
@@ -90,13 +94,10 @@ class SynthDriver(BaseSynthDriver):
 		BaseSynthDriver.InflectionSetting(),
 		BaseSynthDriver.VolumeSetting(),
 		NumericDriverSetting(
-			# SPF scales output duration linearly (100 = normal, lower =
-			# faster); near 0 speech collapses to a blip with no spoken way
-			# to recover, so the slider floors at 10. Inline [:spf] and a
-			# hand-edited config can still go lower.
+			# The engine clamps [:spf] to 1..500.
 			"spf", "SPF (duration scale, 100 = normal)", defaultVal=100,
-			minVal=10, maxVal=_params.SPF_RANGE[1],
-			availableInSettingsRing=True,
+			minVal=_params.SPF_RANGE[0], maxVal=_params.SPF_RANGE[1],
+			minStep=1, normalStep=1, availableInSettingsRing=True,
 		),
 		NumericDriverSetting(
 			"sentencePause", "Sentence pause (ms)", defaultVal=0,
@@ -158,8 +159,7 @@ class SynthDriver(BaseSynthDriver):
 		self._ratePct = 50  # NVDA 0..100 -> 75..300 wpm
 		self._rateBoost = False
 		self._rateBoostMultiplier = 200  # % Sonic stretch while boost is on
-		self._pitch = 50  # NVDA 0..100; 50 = the voice's own pitch
-		self._inflection = 50  # NVDA 0..100; 50 = the voice's own pitch range
+		self._resetSliders()
 		self._volume = 72  # [:vo set], 0..99
 		self._spf = 100
 		self._sentencePause = 0
@@ -222,7 +222,7 @@ class SynthDriver(BaseSynthDriver):
 		parts = [self._commandPrefix()]
 		hasContent = False
 		sayLetter = False
-		pitchMul = 1.0
+		ap = None
 		rateMul = 1.0
 		volumeMul = 1.0
 
@@ -235,7 +235,7 @@ class SynthDriver(BaseSynthDriver):
 					# engine announces it as "vertical tab".
 					parts.append("[:say clause]")
 				ops.append(("text", "".join(parts)))
-			parts = [self._commandPrefix(rateMul, pitchMul, volumeMul)]
+			parts = [self._commandPrefix(rateMul, ap, volumeMul)]
 			if sayLetter:
 				parts.append("[:say letter]")
 			hasContent = False
@@ -262,8 +262,8 @@ class SynthDriver(BaseSynthDriver):
 				flush()
 				ops.append(("silence", item.time))
 			elif isinstance(item, PitchCommand):
-				pitchMul = item.multiplier
-				parts.append("[:dv ap %d]" % self._effectiveAp(pitchMul))
+				ap = self._commandAp(item)
+				parts.append("[:dv ap %d]" % ap)
 			elif isinstance(item, RateCommand):
 				rateMul = item.multiplier
 				parts.append("[:rate %d]" % self._effectiveRate(rateMul))
@@ -305,24 +305,31 @@ class SynthDriver(BaseSynthDriver):
 	def _effectiveVolume(self, mul=1.0):
 		return _clamp(int(self._volume * mul), *_params.VOLUME_RANGE)
 
-	def _effectiveAp(self, pitchCommandMul=1.0):
-		"""Average pitch: the voice's ap scaled by the NVDA pitch slider (50 =
-		unchanged, exponential 0.5x..2x) and any inline PitchCommand multiplier."""
-		base = self._currentParams()["ap"]
-		return _clamp(int(round(base * self._pitchFactor(pitchCommandMul))),
-					  *_params.VOICE_LIMITS["ap"])
+	def _commandAp(self, command):
+		try:
+			pct = command.newValue
+		except Exception:
+			try:
+				pct = self._get_pitch() * command.multiplier
+			except Exception:
+				pct = self._get_pitch()
+		return _params.fromPercent("ap", pct)
 
-	def _commandPrefix(self, rateMul=1.0, pitchMul=1.0, volumeMul=1.0):
+	def _commandPrefix(self, rateMul=1.0, ap=None, volumeMul=1.0):
 		"""Inline command prefix for the current voice and all live settings."""
+		params = self._currentParams()
+		params.update(self._slider)
+		if ap is not None:
+			params["ap"] = ap
 		return self._commandPrefixFor(
-			self._voiceBase(), self._currentParams(),
+			self._voiceBase(), params,
 			isCustom=self._customVoice() is not None,
-			rateMul=rateMul, pitchMul=pitchMul, volumeMul=volumeMul,
+			rateMul=rateMul, volumeMul=volumeMul,
 		)
 
 	def _commandPrefixFor(
 		self, base, params, isCustom=True,
-		rateMul=1.0, pitchMul=1.0, volumeMul=1.0,
+		rateMul=1.0, volumeMul=1.0,
 	):
 		"""Build the inline prefix for base voice `base` with `[:dv]` `params`.
 
@@ -342,13 +349,11 @@ class SynthDriver(BaseSynthDriver):
 		]
 		# A custom voice is fully defined by its parameters, so emit all of
 		# them — [:nX] only gives the engine its starting point. For a built-in,
-		# emit only what differs from its own table. ap/pr are added whenever
-		# the NVDA pitch/inflection sliders are off-center.
+		# emit only what differs from its own table.
 		if isCustom:
 			dv = OrderedDict(
 				(code, params[code]) for code, _label, _cat in _params.VOICE_PARAMS
 			)
-			defaults = params
 		else:
 			defaults = _params.VOICE_DEFAULTS[base]
 			dv = OrderedDict(
@@ -356,26 +361,15 @@ class SynthDriver(BaseSynthDriver):
 				for code, _label, _cat in _params.VOICE_PARAMS
 				if params[code] != defaults[code]
 			)
-		ap = _clamp(int(round(params["ap"] * self._pitchFactor(pitchMul))),
-					*_params.VOICE_LIMITS["ap"])
-		if ap != defaults["ap"] or "ap" in dv:
-			dv["ap"] = ap
-		pr = _clamp(int(round(params["pr"] * self._inflection / 50.0)),
-					*_params.VOICE_LIMITS["pr"])
-		if pr != defaults["pr"] or "pr" in dv:
-			dv["pr"] = pr
 		if dv:
 			sb.append("[:dv %s]" % " ".join("%s %d" % kv for kv in dv.items()))
 		return "".join(sb)
-
-	def _pitchFactor(self, pitchCommandMul=1.0):
-		return 2.0 ** ((self._pitch - 50) / 50.0) * pitchCommandMul
 
 	def previewVoice(self, base, params, text=None):
 		"""Speak a sample in voice (base, params) — used by the Test button.
 
 		Bypasses the current voice so the manager hears exactly the edited
-		parameters, at the current rate/volume/pitch/global settings.
+		parameters, at the current rate/volume/global settings.
 		"""
 		if base not in _params.VOICES:
 			base = "paul"
@@ -537,6 +531,9 @@ class SynthDriver(BaseSynthDriver):
 		still caches). Called by the voice manager after a change."""
 		if hasattr(self, "_availableVoices"):
 			del self._availableVoices
+		# Pick up ap/pr edits to the active custom voice.
+		if self._sliderParams() != self._sliderDefaults:
+			self._resetSliders()
 
 	def _get_voice(self):
 		return self._voice
@@ -544,7 +541,29 @@ class SynthDriver(BaseSynthDriver):
 	def _set_voice(self, value):
 		if value not in _params.VOICES and self._customVoice(value) is None:
 			value = "paul"
-		self._voice = value
+		if value != self._voice:
+			self._voice = value
+			# Sliders start at the new voice's own ap/pr.
+			self._resetSliders()
+
+	def _sliderParams(self):
+		params = self._currentParams()
+		return {code: params[code] for code in SLIDER_PARAMS.values()}
+
+	def _resetSliders(self):
+		self._sliderDefaults = self._sliderParams()
+		self._slider = dict(self._sliderDefaults)
+
+	def _getSlider(self, setting):
+		code = SLIDER_PARAMS[setting]
+		return _params.toPercent(code, self._slider[code])
+
+	def _setSlider(self, setting, value):
+		value = _clamp(int(value), 0, 100)
+		# Same percent: keep the exact value (e.g. Kit's 306 Hz, not 305).
+		if value != self._getSlider(setting):
+			code = SLIDER_PARAMS[setting]
+			self._slider[code] = _params.fromPercent(code, value)
 
 	def _customVoice(self, voiceId=None):
 		"""The stored record for a custom voice id, or None."""
@@ -587,16 +606,16 @@ class SynthDriver(BaseSynthDriver):
 		self._rateBoostMultiplier = _clamp(value, 100, 600)
 
 	def _get_pitch(self):
-		return self._pitch
+		return self._getSlider("pitch")
 
 	def _set_pitch(self, value):
-		self._pitch = _clamp(value, 0, 100)
+		self._setSlider("pitch", value)
 
 	def _get_inflection(self):
-		return self._inflection
+		return self._getSlider("inflection")
 
 	def _set_inflection(self, value):
-		self._inflection = _clamp(value, 0, 100)
+		self._setSlider("inflection", value)
 
 	def _get_volume(self):
 		return int(round(self._volume * 100.0 / _params.VOLUME_RANGE[1]))
@@ -610,9 +629,7 @@ class SynthDriver(BaseSynthDriver):
 		return self._spf
 
 	def _set_spf(self, value):
-		# Floor at the slider minimum even for values arriving from config:
-		# near-0 SPF collapses speech to a blip with no spoken way back.
-		self._spf = _clamp(value, 10, _params.SPF_RANGE[1])
+		self._spf = _clamp(value, *_params.SPF_RANGE)
 
 	def _get_sentencePause(self):
 		return self._sentencePause
