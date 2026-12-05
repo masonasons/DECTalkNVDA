@@ -139,6 +139,16 @@ VOICE_DEFAULTS = {
 # Global (voice-independent) parameter ranges, matching the sibling apps.
 RATE_RANGE = (75, 600)  # words per minute; [:rate N]
 VOLUME_RANGE = (0, 99)  # [:vo set N]
-SPF_RANGE = (0, 100)  # [:spf N]
+SPF_RANGE = (1, 500)  # [:spf N]
 SENTENCE_PAUSE_RANGE = (-380, 2000)  # ms added to the period pause; [:pp N]
 COMMA_PAUSE_RANGE = (-40, 2000)  # ms added to the comma pause; [:cp N]
+
+
+def toPercent(code, value):
+	lo, hi = VOICE_LIMITS[code]
+	return int(round((value - lo) * 100.0 / (hi - lo)))
+
+
+def fromPercent(code, percent):
+	lo, hi = VOICE_LIMITS[code]
+	return max(lo, min(hi, int(round(lo + percent * (hi - lo) / 100.0))))
